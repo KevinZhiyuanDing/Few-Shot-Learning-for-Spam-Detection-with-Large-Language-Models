@@ -135,7 +135,14 @@ def train_or_test(args, model, tokenizer, batch, optimizer=None, is_training=Tru
         if is_training:
             assert optimizer is not None, "Optimizer must be provided during training."
 
-            loss = bpd / accumulation_steps
+            # Class-weighted loss: upweight spam examples to encourage memorization
+            spam_loss_weight = getattr(args, "spam_loss_weight", 1.0)
+            labels_tensor = torch.as_tensor(label_indexs, device=device)
+            class_weights = torch.where(labels_tensor == 1, torch.as_tensor(spam_loss_weight, device=device, dtype=bpd_per_example.dtype), torch.tensor(1.0, device=device, dtype=bpd_per_example.dtype))
+
+            weighted_bpd = (bpd_per_example * class_weights).mean()
+
+            loss = weighted_bpd / accumulation_steps
             loss.backward()
 
             if step_optimizer:
@@ -186,6 +193,8 @@ if __name__ == "__main__":
     parser.add_argument("--num_iterations", type=int, default=100)
     parser.add_argument("--learning_rate", type=float, default=1e-5)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of steps to accumulate gradients before updating")
+    parser.add_argument("--spam_loss_weight", type=float, default=1.0,
+                        help="Additional loss weight for spam examples (default: 1.0 = no reweighting)")
     
     # Early stopping
     parser.add_argument("--early_stopping_patience", type=int, default=None,
