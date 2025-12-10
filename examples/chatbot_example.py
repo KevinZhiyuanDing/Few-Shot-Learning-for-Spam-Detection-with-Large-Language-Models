@@ -46,7 +46,7 @@ if __name__ == "__main__":
     model.eval()
 
     messages = [
-        {"role": "user", "content": "What is gravity?"}
+        {"role": "user", "content": "Identify characteristics of spam email."}
     ]
 
     input_text = tokenizer.apply_chat_template(messages, tokenize=False)

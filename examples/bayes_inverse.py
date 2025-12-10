@@ -20,7 +20,7 @@ from tqdm import tqdm
 import argparse
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset, random_split
 from torch.nn import functional as F
 
 
@@ -80,11 +80,7 @@ def bayes_inverse_llm_classifier(args, model, batch, tokenizer, device):
         '''
         seq_log_prob = rearrange(seq_log_prob, '(c b) -> b c', c=2)
         
-        '''
-        Apply softmax over ham/spam dimension to get probabilities.
-        The shape of probs will be (2, batch_size), where probs[0, :] is ham probability and probs[1, :] is spam probability.
-        probs[:, i] gives the category distribution used to classify spam and ham for the i-th email in the batch.
-        '''
+        
         probs = F.softmax(seq_log_prob, dim=-1)
 
         labels_pred = torch.argmax(probs, dim=-1)
@@ -96,14 +92,17 @@ def bayes_inverse_llm_classifier(args, model, batch, tokenizer, device):
 
         return is_correct, (probs.detach().cpu(), labels_pred.detach().cpu())
 
-def train_or_test(args, model, tokenizer, batch, optimizer=None, is_training=True):
+def train_or_test(args, model, tokenizer, batch, optimizer=None, is_training=True, accumulation_steps=1, step_optimizer=True):
     if is_training:
         model.train()
     else:
         model.eval()
 
+    # Get device from model
+    device = next(model.parameters()).device
+
     _, subjects, messages, label_indexs = batch
-    
+
     if -1 in label_indexs:
         bpd = None
     else:
@@ -112,15 +111,31 @@ def train_or_test(args, model, tokenizer, batch, optimizer=None, is_training=Tru
         prompts = [get_prompt(subject=subj, message=msg, label=label, max_seq_length=args.max_seq_len) for subj, msg, label in zip(subjects, messages, labels_text)]
 
         seq_log_prob = get_seq_log_prob(prompts, tokenizer, model, device=device)
-        
-        num_characters = torch.tensor([len(prompt) for prompt in prompts], device=device).sum()
-        bpd = -seq_log_prob.sum()/num_characters
+        # Per-example character counts so we can apply class weights
+        prompt_lengths = torch.tensor([len(prompt) for prompt in prompts], device=device, dtype=seq_log_prob.dtype)
+
+        # Bits-per-character per example (negative log-likelihood normalized by length)
+        bpd_per_example = -seq_log_prob / prompt_lengths
+
+        # Unweighted average BPD (for logging/comparison)
+        bpd = bpd_per_example.mean()
 
         if is_training:
             assert optimizer is not None, "Optimizer must be provided during training."
-            optimizer.zero_grad()
-            bpd.backward()
-            optimizer.step()
+
+            # Class-weighted loss: upweight spam examples to encourage memorization
+            spam_loss_weight = getattr(args, "spam_loss_weight", 1.0)
+            labels_tensor = torch.as_tensor(label_indexs, device=device)
+            class_weights = torch.where(labels_tensor == 1, torch.as_tensor(spam_loss_weight, device=device, dtype=bpd_per_example.dtype), torch.tensor(1.0, device=device, dtype=bpd_per_example.dtype))
+
+            weighted_bpd = (bpd_per_example * class_weights).mean()
+
+            loss = weighted_bpd / accumulation_steps
+            loss.backward()
+
+            if step_optimizer:
+                optimizer.step()
+                optimizer.zero_grad()
 
     is_correct, (probs, labels_pred) = bayes_inverse_llm_classifier(args, model, batch, tokenizer, device=device)
 
@@ -164,6 +179,16 @@ if __name__ == "__main__":
     # Training hyperparameters
     parser.add_argument("--num_iterations", type=int, default=100)
     parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of steps to accumulate gradients before updating")
+    parser.add_argument("--spam_loss_weight", type=float, default=1.0,
+                        help="Additional loss weight for spam examples (default: 1.0 = no reweighting)")
+    
+    # Weight decay for regularization
+    parser.add_argument("--weight_decay", type=float, default=0.0,
+                        help="Weight decay (L2 regularization) coefficient for optimizer (default: 0.0)")
+    
+    parser.add_argument("--checkpoint_dir", type=str, default="examples/ckpts",
+                        help="Directory to save model checkpoints")
     args = parser.parse_args()
 
     load_dotenv()
@@ -201,7 +226,14 @@ if __name__ == "__main__":
 
     # Set up datasets and dataloaders
     train_n_val_dataset = CPEN455_2025_W1_Dataset(csv_path=args.dataset_path)
-    training_dataset, val_dataset = prepare_subset(train_n_val_dataset, int(0.8 * len(train_n_val_dataset)), ratio_spam=0.5, return_remaining=True)
+
+    # Default: mixed spam/ham with balanced spam ratio
+    training_dataset, val_dataset = prepare_subset(
+        train_n_val_dataset,
+        int(0.9 * len(train_n_val_dataset)),
+        ratio_spam=0.5,
+        return_remaining=True,
+    )
     test_dataset = CPEN455_2025_W1_Dataset(csv_path=args.test_dataset_path)
 
     training_dataloader = DataLoader(
@@ -222,11 +254,38 @@ if __name__ == "__main__":
         shuffle=False
         )
     
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), 
+        lr=args.learning_rate,
+        weight_decay=args.weight_decay
+    )
+    
+    if args.weight_decay > 0:
+        print(f"Weight decay enabled: {args.weight_decay}")
+    else:
+        print("Weight decay disabled (weight_decay=0.0)")
     
     if os.path.exists(args.prob_output_folder) == False:
         os.makedirs(args.prob_output_folder)
+    
+    if os.path.exists(args.checkpoint_dir) == False:
+        os.makedirs(args.checkpoint_dir)
+    
+    # Early stopping setup
+    early_stopping_enabled = (args.early_stopping_patience is not None and 
+                              args.early_stopping_patience > 0 and 
+                              is_required_training(args.method))
+    
+    best_val_accuracy = float('-inf')
+    best_val_bpd = float('inf')
+    patience_counter = 0
+    best_model_state = None
+    
+    if early_stopping_enabled:
+        print(f"Early stopping enabled: patience={args.early_stopping_patience}, min_delta={args.early_stopping_min_delta}")
+        print(f"Monitoring: validation accuracy (maximize) and validation BPD (minimize)")
 
+    optimizer.zero_grad()
     for iteration in tqdm(range(args.num_iterations), desc="Training"):
                     
         if (iteration + 1) % 10 == 0:
@@ -246,16 +305,67 @@ if __name__ == "__main__":
                     val_acc_logger.update(is_correct)
                     val_bpd_logger.update(bpd.item())
 
-                    wandb.log({
-                        "val_avg_bpd": val_bpd_logger.compute_average(),
-                        "val_avg_accuracy": val_acc_logger.compute_accuracy(),
-                        "training_iteration": iteration,
-                        })
+            val_accuracy = val_acc_logger.compute_accuracy()
+            val_bpd = val_bpd_logger.compute_average()
+            
+            wandb.log({
+                "val_avg_bpd": val_bpd,
+                "val_avg_accuracy": val_accuracy,
+                "training_iteration": iteration,
+            })
+            
+            print(f"Validation accuracy: {val_accuracy:.4f}, Validation BPD: {val_bpd:.4f}")
+            
+            # Early stopping logic
+            if early_stopping_enabled:
+                # Check if validation accuracy improved (higher is better)
+                acc_improvement = val_accuracy - best_val_accuracy
+                # Check if validation BPD improved (lower is better)
+                bpd_improvement = best_val_bpd - val_bpd
+                
+                # Model improved if either accuracy increased OR BPD decreased
+                accuracy_improved = acc_improvement > args.early_stopping_min_delta
+                bpd_improved = bpd_improvement > args.early_stopping_min_delta
+                
+                if accuracy_improved or bpd_improved:
+                    # New best model found (kept only in memory)
+                    if accuracy_improved:
+                        best_val_accuracy = val_accuracy
+                    if bpd_improved:
+                        best_val_bpd = val_bpd
+                    
+                    patience_counter = 0
+                    best_model_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                    
+                    improvements = []
+                    if accuracy_improved:
+                        improvements.append(f"accuracy: {val_accuracy:.4f} (Δ+{acc_improvement:.4f})")
+                    if bpd_improved:
+                        improvements.append(f"BPD: {val_bpd:.4f} (Δ-{bpd_improvement:.4f})")
+                    print(f"New best model! {' | '.join(improvements)}")
+                else:
+                    patience_counter += 1
+                    print(f"No improvement for {patience_counter} validation check(s) (best acc: {best_val_accuracy:.4f}, best BPD: {best_val_bpd:.4f})")
+                    
+                    # Check if we should stop early
+                    if patience_counter >= args.early_stopping_patience:
+                        print(f"\nEarly stopping triggered after {iteration + 1} iterations!")
+                        print(f"Best validation accuracy: {best_val_accuracy:.4f}")
+                        print(f"Best validation BPD: {best_val_bpd:.4f}")
+                        print(f"Best model was at iteration {iteration + 1 - patience_counter * 10}")
+                        # print(f"Restoring best model weights...")
+                        
+                        # Restore best model
+                        # model.load_state_dict(best_model_state)
+                        # model = model.to(device)
+                        break
                     
         if not is_required_training(args.method):
             break
                     
         batch = next(iter(training_dataloader))
+        
+        step_optimizer = (iteration + 1) % args.gradient_accumulation_steps == 0
         
         bpd, is_correct, _ = train_or_test(
             args = args, 
@@ -263,13 +373,41 @@ if __name__ == "__main__":
             tokenizer = tokenizer, 
             batch = batch, 
             optimizer = optimizer,
-            is_training = True)
+            is_training = True,
+            accumulation_steps = args.gradient_accumulation_steps,
+            step_optimizer = step_optimizer)
         
         wandb.log({
             "training_batch_bpd": bpd.item(),
             "training_batch_acc": is_correct.float().mean().item(),
             "training_iteration": iteration,
             })
+
+    # Restore best model if early stopping was enabled and we didn't already restore it
+    if early_stopping_enabled and best_model_state is not None:
+        # Only restore if we didn't break early (i.e., we completed all iterations)
+        if patience_counter < args.early_stopping_patience:
+            print(f"\nTraining completed. (Not restoring best model, keeping final)")
+            print(f"  Best validation accuracy: {best_val_accuracy:.4f}")
+            print(f"  Best validation BPD: {best_val_bpd:.4f}")
+            # model.load_state_dict(best_model_state)
+            # model = model.to(device)
+        else:
+            # We broke early, model was already restored
+            print(f"\nTraining stopped early. (Not restoring best model, keeping final)")
+            print(f"  Best validation accuracy: {best_val_accuracy:.4f}")
+            print(f"  Best validation BPD: {best_val_bpd:.4f}")
+
+    # Save final model checkpoint
+    if is_required_training(args.method):
+        final_checkpoint_path = os.path.join(args.checkpoint_dir, f"model_{args.method}_final.pt")
+        torch.save(model.state_dict(), final_checkpoint_path)
+        print(f"Saving final model checkpoint to {final_checkpoint_path}")
+        
+        # Print summary if early stopping was used
+        if early_stopping_enabled and best_val_accuracy > float('-inf'):
+            print(f"Best validation accuracy during training: {best_val_accuracy:.4f}")
+            print(f"Best validation BPD during training: {best_val_bpd:.4f}")
 
     # After training, save probabilities on test set
     train_n_val_dataloader = DataLoader(

@@ -37,6 +37,15 @@ if __name__ == "__main__":
     parser.add_argument("--test_dataset_path", type=str, default="autograder/cpen455_released_datasets/test_subset.csv")
     parser.add_argument("--prob_output_folder", type=str, default="bayes_inverse_probs")
     parser.add_argument("--user_prompt", type=str, default="")
+    # Default spam_prior is set to a small value so that, when the autograder
+    # runs this script without arguments, it uses the same strong ham-biased
+    # prior you tuned during training.
+    parser.add_argument(
+        "--spam_prior",
+        type=float,
+        default=1e-5,
+        help="Custom prior probability for spam (0-1). Defaults to 1e-5.",
+    )
     
     # Training hyperparameters
     parser.add_argument("--num_iterations", type=int, default=100)
@@ -57,10 +66,20 @@ if __name__ == "__main__":
     base_path = _resolve_snapshot_path(checkpoint, cache_dir=model_cache_dir)
     config = Config._find_config_files(base_path)
 
-    # Load model
+    # Load base model weights
     model = LlamaModel(config)
     load_model_weights(model, checkpoint, cache_dir=model_cache_dir, device=device)
     model = model.to(device)
+
+    # If a finetuned checkpoint exists, load it on top of the base model.
+    # This lets save_prob_example use model_full_finetune_final.pt when present
+    # (e.g., after running the full finetune script), which is what you want
+    # when generating probabilities for grading.
+    finetuned_ckpt_path = os.path.join("examples", "ckpts", "model_full_finetune_final.pt")
+    if os.path.exists(finetuned_ckpt_path):
+        print(f"Loading finetuned weights from {finetuned_ckpt_path}")
+        state_dict = torch.load(finetuned_ckpt_path, map_location=device)
+        model.load_state_dict(state_dict)
     
     test_dataset = CPEN455_2025_W1_Dataset(csv_path=args.test_dataset_path)
     
