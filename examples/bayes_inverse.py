@@ -182,6 +182,10 @@ if __name__ == "__main__":
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of steps to accumulate gradients before updating")
     parser.add_argument("--spam_loss_weight", type=float, default=1.0,
                         help="Additional loss weight for spam examples (default: 1.0 = no reweighting)")
+    parser.add_argument("--early_stopping_patience", type=int, default=None,
+                        help="Number of validation checks to wait before early stopping (None to disable)")
+    parser.add_argument("--early_stopping_min_delta", type=float, default=0.0,
+                        help="Minimum change in validation accuracy to qualify as an improvement")
     
     # Weight decay for regularization
     parser.add_argument("--weight_decay", type=float, default=0.0,
