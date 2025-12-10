@@ -4,5 +4,8 @@ uv run -m examples.bayes_inverse \
   --batch_size 4 \
   --num_iterations 300 \
   --learning_rate 5e-6 \
-  --weight_decay 0.001 \
+  --weight_decay 0.01 \
+  --early_stopping_patience 10 \
+  --early_stopping_min_delta 0.001 \
+  --spam_prior 0.5 \
   --checkpoint_dir examples/ckpts

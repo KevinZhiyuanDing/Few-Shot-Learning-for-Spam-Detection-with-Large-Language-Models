@@ -80,7 +80,19 @@ def bayes_inverse_llm_classifier(args, model, batch, tokenizer, device):
         '''
         seq_log_prob = rearrange(seq_log_prob, '(c b) -> b c', c=2)
         
+        # Add priors
+        spam_prior = getattr(args, "spam_prior", None)
+        if spam_prior is None:
+            spam_prior = 0.5
+
+        priors = torch.tensor([1 - spam_prior, spam_prior], device=device)
+        seq_log_prob += torch.log(priors)
         
+        '''
+        Apply softmax over ham/spam dimension to get probabilities.
+        The shape of probs will be (2, batch_size), where probs[0, :] is ham probability and probs[1, :] is spam probability.
+        probs[:, i] gives the category distribution used to classify spam and ham for the i-th email in the batch.
+        '''
         probs = F.softmax(seq_log_prob, dim=-1)
 
         labels_pred = torch.argmax(probs, dim=-1)
@@ -123,14 +135,7 @@ def train_or_test(args, model, tokenizer, batch, optimizer=None, is_training=Tru
         if is_training:
             assert optimizer is not None, "Optimizer must be provided during training."
 
-            # Class-weighted loss: upweight spam examples to encourage memorization
-            spam_loss_weight = getattr(args, "spam_loss_weight", 1.0)
-            labels_tensor = torch.as_tensor(label_indexs, device=device)
-            class_weights = torch.where(labels_tensor == 1, torch.as_tensor(spam_loss_weight, device=device, dtype=bpd_per_example.dtype), torch.tensor(1.0, device=device, dtype=bpd_per_example.dtype))
-
-            weighted_bpd = (bpd_per_example * class_weights).mean()
-
-            loss = weighted_bpd / accumulation_steps
+            loss = bpd / accumulation_steps
             loss.backward()
 
             if step_optimizer:
@@ -175,13 +180,14 @@ if __name__ == "__main__":
     parser.add_argument("--test_dataset_path", type=str, default="autograder/cpen455_released_datasets/test_subset.csv")
     parser.add_argument("--prob_output_folder", type=str, default="bayes_inverse_probs")
     parser.add_argument("--user_prompt", type=str, default="")
+    parser.add_argument("--spam_prior", type=float, default=0.5, help="Prior probability of spam (default: 0.5)")
     
     # Training hyperparameters
     parser.add_argument("--num_iterations", type=int, default=100)
     parser.add_argument("--learning_rate", type=float, default=1e-5)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of steps to accumulate gradients before updating")
-    parser.add_argument("--spam_loss_weight", type=float, default=1.0,
-                        help="Additional loss weight for spam examples (default: 1.0 = no reweighting)")
+    
+    # Early stopping
     parser.add_argument("--early_stopping_patience", type=int, default=None,
                         help="Number of validation checks to wait before early stopping (None to disable)")
     parser.add_argument("--early_stopping_min_delta", type=float, default=0.0,
