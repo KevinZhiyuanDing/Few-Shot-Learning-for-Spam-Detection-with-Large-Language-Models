@@ -2,11 +2,11 @@ uv run -m examples.bayes_inverse \
   --method full_finetune \
   --max_seq_len 256 \
   --batch_size 4 \
-  --num_iterations 500 \
+  --num_iterations 300 \
   --learning_rate 5e-6 \
   --weight_decay 0.001 \
   --early_stopping_patience 10 \
   --early_stopping_min_delta 0.001 \
-  --spam_prior 0.01 \
-  --spam_loss_weight 10.0 \
+  --spam_prior 0.001 \
+  --spam_loss_weight 100.0 \
   --checkpoint_dir examples/ckpts
